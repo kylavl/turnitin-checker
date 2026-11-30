@@ -3,213 +3,201 @@ import io, re, uuid, datetime, html
 from docx import Document
 from docx.enum.text import WD_COLOR_INDEX
 from reportlab.lib.pagesizes import letter
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, PageBreak
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib import colors
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+from reportlab.lib.styles import getSampleStyleSheet
 
-st.set_page_config(page_title="Writing Review Checker", page_icon="📝", layout="wide")
-
+st.set_page_config(page_title="Academic Writing Review", page_icon="📝", layout="wide")
 st.markdown("""<style>
-.block-container{padding-top:2rem;max-width:1150px}
-.review-card{border-left:5px solid #D97706;background:#FFF7E6;padding:1rem;border-radius:8px;margin:.5rem 0}
-.small-muted{color:#64748b;font-size:.9rem}
+[data-testid="stAppViewContainer"]{background:#f7f8fb}
+.block-container{max-width:1100px;padding-top:2rem}
+h1,h2,h3{color:#16324f}
 </style>""", unsafe_allow_html=True)
 
-# This app provides transparent writing/citation review prompts only.
-# It does NOT compare against external sources or determine AI authorship.
-CITATION_RE = re.compile(r"\([^()]*\b(?:19|20)\d{2}\b[^()]*\)|\[[0-9,\- ]+\]|\b(?:et al\.|doi:|https?://)", re.I)
-FACTUAL_CUES = re.compile(r"\b(?:according to|research shows|studies show|study found|reported that|data indicate|results showed|the literature|previous studies|significantly|therefore|thus|consequently|in recent years)\b", re.I)
-
-
 def authenticate():
-    if st.session_state.get("authenticated"):
-        return True
-    st.title("📝 Writing Review Checker")
+    if "authenticated" not in st.session_state: st.session_state.authenticated=False
+    if st.session_state.authenticated: return True
+    st.title("📝 Academic Writing Review")
     st.subheader("Login")
     with st.form("login"):
-        username = st.text_input("Username")
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Login", use_container_width=True)
+        username=st.text_input("Username")
+        password=st.text_input("Password",type="password")
+        submitted=st.form_submit_button("Login")
     if submitted:
-        users = st.secrets.get("users", {})
-        admin_pw = st.secrets.get("admin_password", "")
-        if username == "admin" and admin_pw and password == admin_pw:
-            st.session_state.authenticated = True
-            st.session_state.current_user = "admin"
-            st.session_state.is_admin = True
-            st.rerun()
-        elif username in users and password == users[username]:
-            st.session_state.authenticated = True
-            st.session_state.current_user = username
-            st.session_state.is_admin = False
-            st.rerun()
-        else:
-            st.error("Incorrect username or password.")
-    st.info("For access, contact your instructor.")
+        users=st.secrets.get("users",{})
+        if username=="admin" and password==st.secrets.get("admin_password",""):
+            st.session_state.authenticated=True; st.session_state.current_user="admin"; st.session_state.is_admin=True
+        elif username in users and users[username]==password:
+            st.session_state.authenticated=True; st.session_state.current_user=username; st.session_state.is_admin=False
+        else: st.error("Login failed. Check your username and password.")
+        st.rerun()
+    st.caption("Account access is configured by the app administrator.")
     return False
 
+def extract_docx(upload):
+    doc=Document(upload)
+    paragraphs=[p.text.strip() for p in doc.paragraphs if p.text.strip()]
+    return paragraphs, doc
 
-def extract_paragraphs(upload):
-    doc = Document(upload)
-    return [(p.text, p.style.name if p.style else "Normal") for p in doc.paragraphs if p.text.strip()]
+def review_text(paras):
+    findings={}
+    factual=re.compile(r'\b(according to|research shows|studies show|reported that|statistics|data indicate|increased|decreased|causes|results in|therefore)\b',re.I)
+    citation=re.compile(r'\([^)]{2,80}\b(19|20)\d{2}\b[^)]*\)|\[\d+\]|https?://|doi:',re.I)
+    for i,p in enumerate(paras):
+        notes=[]
+        words=p.split()
+        if len(words)>=25 and factual.search(p) and not citation.search(p):
+            notes.append("Check whether this factual/research claim needs a citation.")
+        if len(words)>45 and not re.search(r'[.!?]["\']?$',p):
+            notes.append("Check sentence boundaries and punctuation; this paragraph may contain a long sentence.")
+        if len(words)>120: notes.append("Consider splitting this long paragraph into smaller paragraphs.")
+        if re.search(r'\b(very|really|basically|actually|thing|stuff)\b',p,re.I):
+            notes.append("Consider replacing vague or informal wording with precise terms.")
+        if notes: findings[i]=notes
+    return findings
 
+def docx_report(paras,findings):
+    d=Document(); d.add_heading("Writing Review Copy",0)
+    d.add_paragraph("Automated prompts only. Not a plagiarism result or AI-authorship assessment.")
+    for i,p in enumerate(paras):
+        para=d.add_paragraph(p)
+        if i in findings:
+            for run in para.runs: run.font.highlight_color=WD_COLOR_INDEX.YELLOW
+            d.add_paragraph("Review prompts: "+"; ".join(findings[i]))
+    b=io.BytesIO(); d.save(b); return b.getvalue()
 
-def review_paragraph(text):
-    suggestions = []
-    words = re.findall(r"\b\w+\b", text)
-    if len(words) >= 25 and FACTUAL_CUES.search(text) and not CITATION_RE.search(text):
-        suggestions.append("Consider checking whether this factual or research-related statement needs a citation.")
-    if len(words) > 45 and not re.search(r"[.!?][\"')\]]?$", text.strip()):
-        suggestions.append("Check whether this paragraph contains an incomplete sentence or needs punctuation.")
-    if len(words) > 120:
-        suggestions.append("Consider splitting this long paragraph into smaller paragraphs for readability.")
-    if text.count("(") != text.count(")"):
-        suggestions.append("Check whether parentheses are properly paired.")
-    return suggestions
+def pdf_report(paras,findings,filename,user,sid):
+    b=io.BytesIO(); pdf=SimpleDocTemplate(b,pagesize=letter); styles=getSampleStyleSheet(); story=[]
+    story.extend([Paragraph("Academic Writing Review",styles["Title"]),
+        Paragraph(f"Filename: {html.escape(filename)} | User: {html.escape(user)} | ID: {sid}",styles["Normal"]),
+        Spacer(1,12),Paragraph("This report does not compare against external sources or determine AI authorship. Suggestions are automated and should be checked.",styles["Normal"]),Spacer(1,12)])
+    for i,p in enumerate(paras):
+        story.append(Paragraph(f"<b>Paragraph {i+1}</b>: {html.escape(p)}",styles["BodyText"]))
+        for note in findings.get(i,[]): story.append(Paragraph("<font color='#996515'><b>Review prompt:</b> "+html.escape(note)+"</font>",styles["BodyText"]))
+        story.append(Spacer(1,8))
+    pdf.build(story); return b.getvalue()
 
+def save_db(record):
+    try:
+        cfg=st.secrets.get("supabase",{})
+        if not cfg.get("url") or not cfg.get("service_key"): return False
+        from supabase import create_client
+        client=create_client(cfg["url"],cfg["service_key"])
+        client.table("submissions").insert(record).execute()
+        return True
+    except Exception as e:
+        st.session_state.db_error=str(e)
+        return False
 
-def make_annotated_docx(paragraphs, findings, filename):
-    doc = Document()
-    doc.add_heading("Writing Review Copy", 0)
-    doc.add_paragraph(f"Original filename: {filename}")
-    doc.add_paragraph("Review prompts are heuristic suggestions only. They do not establish plagiarism, misconduct, or AI authorship.")
-    for idx, (text, style) in enumerate(paragraphs):
-        p = doc.add_paragraph(style=style if style in [s.name for s in doc.styles] else "Normal")
-        run = p.add_run(text)
-        if findings.get(idx):
-            run.font.highlight_color = WD_COLOR_INDEX.YELLOW
-            note = doc.add_paragraph()
-            nr = note.add_run("REVIEW PROMPT: " + " ".join(findings[idx]))
-            nr.italic = True
-    buf = io.BytesIO()
-    doc.save(buf)
-    return buf.getvalue()
+def get_db_records():
+    try:
+        cfg=st.secrets.get("supabase",{})
+        if not cfg.get("url") or not cfg.get("service_key"): return None
+        from supabase import create_client
+        client=create_client(cfg["url"],cfg["service_key"])
+        return client.table("submissions").select("*").order("submitted_at",desc=True).execute().data
+    except Exception as e:
+        st.session_state.db_error=str(e); return None
 
-
-def make_pdf(paragraphs, findings, filename, user, submission_id, created):
-    buf = io.BytesIO()
-    pdf = SimpleDocTemplate(buf, pagesize=letter, rightMargin=45, leftMargin=45, topMargin=45, bottomMargin=45)
-    styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="ReviewNote", parent=styles["BodyText"], textColor=colors.HexColor("#9A6700"), spaceAfter=8))
-    story = [Paragraph("Writing Review Report", styles["Title"]), Spacer(1, 10)]
-    metadata = f"File: {html.escape(filename)}<br/>User: {html.escape(user)}<br/>Submission ID: {submission_id}<br/>Generated: {created}"
-    story.append(Paragraph(metadata, styles["Normal"]))
-    story.append(Spacer(1, 12))
-    story.append(Paragraph("This report contains automated writing-review prompts only. It is not a plagiarism score, source verification, or AI-authorship assessment.", styles["BodyText"]))
-    story.append(Spacer(1, 14))
-    if not findings:
-        story.append(Paragraph("No review prompts were triggered by the app's simple heuristics. This does not guarantee the document is error-free.", styles["BodyText"]))
-    for idx, (text, _) in enumerate(paragraphs):
-        escaped_text = html.escape(text).replace("\n", "<br/>")
-        story.append(Paragraph(f"<b>Paragraph {idx+1}</b>: {escaped_text}", styles["BodyText"]))
-        for note in findings.get(idx, []):
-            story.append(Paragraph("<b>Review prompt:</b> " + html.escape(note), styles["ReviewNote"]))
-        story.append(Spacer(1, 9))
-    pdf.build(story)
-    return buf.getvalue()
-
-
-def build_result(upload):
-    paragraphs = extract_paragraphs(upload)
-    findings = {i: review_paragraph(text) for i, (text, _) in enumerate(paragraphs)}
-    findings = {i: notes for i, notes in findings.items() if notes}
-    full_text = "\n".join(text for text, _ in paragraphs)
-    word_count = len(re.findall(r"\b\w+\b", full_text))
-    sid = "WR-" + uuid.uuid4().hex[:8].upper()
-    created = datetime.datetime.now().strftime("%B %d, %Y at %I:%M %p")
-    user = st.session_state.get("current_user", "User")
-    docx_bytes = make_annotated_docx(paragraphs, findings, upload.name)
-    pdf_bytes = make_pdf(paragraphs, findings, upload.name, user, sid, created)
-    return {"paragraphs": paragraphs, "findings": findings, "word_count": word_count, "submission_id": sid, "created": created, "filename": upload.name, "docx": docx_bytes, "pdf": pdf_bytes, "review_count": len(findings)}
-
-
-if not authenticate():
-    st.stop()
-
-current_user = st.session_state.get("current_user", "User")
+if not authenticate(): st.stop()
+user=st.session_state.current_user
 with st.sidebar:
-    st.markdown(f"### 👤 {current_user}")
-    st.caption("Writing review prototype")
-    if st.button("Logout", use_container_width=True):
-        for key in list(st.session_state.keys()):
-            del st.session_state[key]
+    st.write("Logged in as:",user)
+    if st.button("Log out"):
+        for k in list(st.session_state.keys()): del st.session_state[k]
         st.rerun()
 
-if st.session_state.get("is_admin", False):
+if st.session_state.get("is_admin"):
     st.title("🛠️ Admin Dashboard")
-    st.warning("This prototype does not store a global submission log or uploaded documents. It only retains records in each active session.")
-    tab1, tab2 = st.tabs(["Overview", "Configured users"])
-    with tab1:
-        st.metric("Configured student accounts", len(st.secrets.get("users", {})))
-        st.markdown("### App capabilities")
-        st.write("• Paragraph-level heuristic writing review")
-        st.write("• Highlighted Word report and PDF report")
-        st.write("• Session-only student history")
-        st.write("• No external source matching or AI-authorship scoring")
-    with tab2:
-        st.markdown("### Usernames")
-        users = st.secrets.get("users", {})
-        if users:
-            for name in users.keys():
-                st.write(f"- {name}")
-        else:
-            st.info("No student users configured in Secrets.")
-        st.caption("Passwords are not displayed.")
+    records=get_db_records()
+    users=st.secrets.get("users",{})
+    st.metric("Configured student accounts",len(users))
+    if records is not None:
+        st.metric("Recorded submissions",len(records))
+        st.subheader("Submission records")
+        if records: st.dataframe(records,use_container_width=True)
+        else: st.info("No records yet.")
+    else:
+        st.info("Connect Supabase to view persistent submission records. Session-independent statistics are unavailable until configured.")
+    st.subheader("Configured accounts")
+    st.write(list(users.keys()))
+    st.caption("Passwords are not displayed. Add/remove accounts in Streamlit Cloud Secrets.")
     st.stop()
 
-st.title("📝 Writing Review Checker")
-st.markdown(f"### Welcome, {current_user}!")
-st.info("Upload a DOCX for basic writing and citation-review prompts. This tool does not check against external databases or detect AI authorship.")
+st.title("📝 Academic Writing Review")
+st.write(f"Welcome, **{user}**.")
+st.warning("Similarity checking and AI-authorship detection are not active in this build. It does not connect to Turnitin or any external database. AI detectors can be inaccurate; scores should not be treated as proof.")
+tabs=st.tabs(["Document Review","Writing Assistant","My History","About"])
 
-uploaded = st.file_uploader("Upload a Word document (.docx)", type=["docx"])
-if uploaded:
-    st.success(f"Uploaded: {uploaded.name}")
-    if st.button("Review document", type="primary", use_container_width=True):
-        with st.spinner("Reviewing paragraphs…"):
-            try:
-                result = build_result(uploaded)
-                st.session_state.setdefault("history", [])
-                st.session_state.history.insert(0, result)
-                st.session_state.history = st.session_state.history[:10]
-                st.session_state.current_result = result
-            except Exception as exc:
-                st.error(f"Could not process document: {exc}")
-
-result = st.session_state.get("current_result")
-if result:
-    st.divider()
-    st.success("Review completed")
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Word count", result["word_count"])
-    c2.metric("Paragraphs needing review", result["review_count"])
-    c3.metric("Submission ID", result["submission_id"])
-    st.markdown("### Download reports")
-    c1, c2 = st.columns(2)
-    with c1:
-        st.download_button("📄 Highlighted Word document", data=result["docx"], file_name=f"Writing_Review_{result['submission_id']}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", use_container_width=True)
-    with c2:
-        st.download_button("📕 Review PDF", data=result["pdf"], file_name=f"Writing_Review_{result['submission_id']}.pdf", mime="application/pdf", use_container_width=True)
-    st.caption(f"Processed: {result['created']} | {result['filename']}")
-    st.markdown("### Passage review")
-    if not result["findings"]:
-        st.success("No review prompts were triggered. This is not a guarantee that the document is error-free.")
-    for i, (text, _) in enumerate(result["paragraphs"]):
-        notes = result["findings"].get(i, [])
-        with st.expander(f"Paragraph {i+1}" + (" — needs review" if notes else ""), expanded=bool(notes)):
-            st.write(text)
-            if notes:
-                for note in notes:
-                    st.markdown(f"<div class='review-card'>🟠 {html.escape(note)}</div>", unsafe_allow_html=True)
+with tabs[0]:
+    st.subheader("Review a Word document")
+    uploaded=st.file_uploader("Upload a .docx file",type=["docx"],key="doc_upload")
+    if uploaded and st.button("Review document",type="primary"):
+        try:
+            paras,_=extract_docx(uploaded)
+            if not paras: st.error("No readable paragraph text was found.")
             else:
-                st.caption("No heuristic review prompt for this paragraph.")
+                findings=review_text(paras); sid="WR-"+uuid.uuid4().hex[:8].upper()
+                created=datetime.datetime.now().isoformat(timespec="seconds")
+                result={"submission_id":sid,"created":created,"filename":uploaded.name,"word_count":sum(len(p.split()) for p in paras),"review_count":len(findings),"findings":findings,"paras":paras,"docx":docx_report(paras,findings),"pdf":pdf_report(paras,findings,uploaded.name,user,sid)}
+                st.session_state.setdefault("history",[]); st.session_state.history.insert(0,result); st.session_state.history=st.session_state.history[:20]
+                st.session_state.current=result
+                save_db({"submission_id":sid,"username":user,"filename":uploaded.name,"word_count":result["word_count"],"review_count":result["review_count"]})
+        except Exception as e: st.error(f"Could not process document: {e}")
+    result=st.session_state.get("current")
+    if result:
+        st.divider(); st.success("Review completed")
+        c1,c2,c3=st.columns(3); c1.metric("Words",result["word_count"]); c2.metric("Paragraphs flagged for review",result["review_count"]); c3.metric("Review ID",result["submission_id"])
+        st.subheader("Review prompts")
+        if result["findings"]:
+            for idx,notes in result["findings"].items():
+                with st.expander(f"Paragraph {idx+1}"):
+                    st.write(result["paras"][idx])
+                    for n in notes: st.markdown("- "+n)
+        else: st.info("No automated review prompts were triggered. This does not mean the document is error-free.")
+        st.download_button("Download annotated Word review",result["docx"],file_name=f"Review_{result['submission_id']}.docx",mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        st.download_button("Download PDF report",result["pdf"],file_name=f"Review_{result['submission_id']}.pdf",mime="application/pdf")
+        st.caption(f"{result['filename']} • {result['created']}")
 
-with st.expander("My recent session history"):
-    history = st.session_state.get("history", [])
-    if not history:
-        st.caption("Your history will appear here during this session.")
-    else:
-        for item in history:
-            st.write(f"**{item['submission_id']}** — {item['filename']} — {item['created']} — {item['review_count']} paragraph(s) flagged for review")
+with tabs[1]:
+    st.subheader("Writing Assistant")
+    st.caption("This offline helper offers basic formatting/phrase suggestions. It is not an AI rewrite service and does not aim to evade AI detectors.")
+    text_input=st.text_area("Paste a passage",height=220,placeholder="Paste a paragraph to review.")
+    if text_input:
+        suggestions=[]
+        replacements={" in order to ":" to ","due to the fact that ":"because ","a lot of ":"many ","very important":"important"}
+        draft=text_input
+        for old,new in replacements.items():
+            if old.lower() in draft.lower():
+                suggestions.append(f"Consider shortening or revising: “{old.strip()}” → “{new.strip()}”.")
+                draft=re.sub(re.escape(old),new,draft,flags=re.I)
+        if len(text_input.split())>45: suggestions.append("Consider splitting the passage if it contains multiple main ideas.")
+        st.markdown("### Basic suggestions")
+        if suggestions:
+            for s in suggestions: st.write("•",s)
+        else: st.write("No simple phrase suggestions were detected.")
+        st.markdown("### Suggested phrase-level edits")
+        st.text_area("Editable version",value=draft,height=180,key="assist_draft")
+        st.info("Review suggestions yourself, preserve your intended meaning, and follow your institution's writing and AI-use policy.")
 
-st.divider()
-st.caption("Writing Review Checker | Automated suggestions may be inaccurate. Review your work and citations carefully.")
+with tabs[2]:
+    st.subheader("My History")
+    history=st.session_state.get("history",[])
+    records=get_db_records()
+    if records is not None:
+        mine=[r for r in records if r.get("username")==user]
+        if mine: st.dataframe(mine,use_container_width=True)
+        else: st.info("No saved database records for this account.")
+    elif history:
+        st.caption("Showing history from this active session only. Connect Supabase for persistent history.")
+        st.dataframe([{"ID":r["submission_id"],"File":r["filename"],"Words":r["word_count"],"Review prompts":r["review_count"],"Date":r["created"]} for r in history],use_container_width=True)
+    else: st.info("No reviewed documents yet.")
+
+with tabs[3]:
+    st.subheader("What is and isn't included")
+    st.markdown("""
+- **Writing review:** simple heuristic prompts about citations, long paragraphs, punctuation and vague wording.
+- **Similarity checker:** not connected to Turnitin or any source-matching database. A real similarity API and authorization are needed.
+- **AI writing indicator:** no AI-detection score is produced. AI detectors can misclassify text.
+- **Writing assistant:** basic offline phrase suggestions only; no detector-evasion feature.
+- **History:** session history by default; Supabase persistence is optional.
+""")
